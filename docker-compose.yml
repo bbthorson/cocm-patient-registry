@@ -1,0 +1,32 @@
+# =============================================================================
+# CareFrame — Docker Compose for Local Development
+# =============================================================================
+# Usage:
+#   docker compose up -d db     # Start just PostgreSQL
+#   docker compose up -d        # Start everything
+#   docker compose down         # Stop everything
+#   docker compose down -v      # Stop and remove volumes (destroys data)
+# =============================================================================
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: cocm-postgres
+    environment:
+      POSTGRES_DB: cocm_registry
+      POSTGRES_USER: cocm
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-localdev}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cocm -d cocm_registry"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+    driver: local

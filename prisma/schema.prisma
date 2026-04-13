@@ -1,0 +1,726 @@
+// =============================================================================
+// CareFrame — Prisma Schema
+// =============================================================================
+// FHIR-aligned data model for the Collaborative Care Model (CoCM) registry.
+// Each entity maps to a FHIR R4 resource where applicable, ensuring data can
+// be serialized to valid FHIR without transformation loss.
+//
+// Standards: FHIR R4, LOINC, SNOMED CT, RxNorm, ICD-10-CM, CPT
+// =============================================================================
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// =============================================================================
+// Enums
+// =============================================================================
+
+/// User roles mapping to CoCM team structure
+enum Role {
+  BHCM             /// Behavioral Health Care Manager — primary daily user
+  PSYCHIATRIC_CONSULTANT /// Psychiatric Consultant — weekly SCR participation
+  PCP              /// Primary Care Provider — receives recommendations
+  ADMIN            /// Program Administrator — manages users, views reports
+}
+
+/// FHIR EpisodeOfCare status values
+enum EpisodeStatus {
+  PLANNED
+  WAITLIST
+  ACTIVE
+  ONHOLD
+  FINISHED
+  CANCELLED
+}
+
+/// Validated assessment instrument types
+enum InstrumentType {
+  PHQ9  /// Patient Health Questionnaire-9 (depression)
+  GAD7  /// Generalized Anxiety Disorder-7 (anxiety)
+  PHQ2  /// Patient Health Questionnaire-2 (depression screen)
+  GAD2  /// Generalized Anxiety Disorder-2 (anxiety screen)
+  CSSRS /// Columbia Suicide Severity Rating Scale
+}
+
+/// Medication status (FHIR MedicationRequest.status)
+enum MedicationStatus {
+  ACTIVE
+  COMPLETED
+  STOPPED
+  ON_HOLD
+}
+
+/// Clinical note types
+enum NoteType {
+  PROGRESS  /// Standard progress note
+  PHONE     /// Phone contact documentation
+  SCR       /// Systematic caseload review note
+  INITIAL   /// Initial assessment/enrollment note
+  DISCHARGE /// Discharge summary
+}
+
+/// Patient consent status
+enum ConsentStatus {
+  ACTIVE
+  REVOKED
+  EXPIRED
+}
+
+/// Billable activity types for CoCM time tracking
+enum ActivityType {
+  CHART_REVIEW         /// Chart review and care plan development
+  PATIENT_CONTACT      /// Phone, video, in-person, or portal contact
+  CARE_COORDINATION    /// Coordination with PCP, consultant, or external providers
+  SCR_PARTICIPATION    /// Systematic caseload review participation
+  MEDICATION_MGMT      /// Medication management coordination
+  REFERRAL_MGMT        /// Referral management and follow-up
+  DOCUMENTATION        /// Clinical documentation
+  OTHER_BILLABLE       /// Other billable activities
+  NON_BILLABLE         /// Non-billable activities (travel, admin, training)
+}
+
+/// Contact type for patient engagement tracking
+enum ContactType {
+  PHONE
+  VIDEO
+  IN_PERSON
+  PORTAL_MESSAGE
+  EMAIL
+}
+
+/// Billing event status
+enum BillingEventStatus {
+  READY_TO_BILL    /// All compliance gates passed, threshold met
+  COMPLIANCE_HOLD  /// Threshold met but a compliance gate failed
+  PENDING          /// Below threshold, billing period not yet closed
+  SUBMITTED        /// Submitted to payer
+  ACCEPTED         /// Accepted by payer
+  DENIED           /// Denied by payer
+}
+
+/// Audit log action types
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+  ACCESS
+  LOGIN
+  LOGOUT
+  BULK_IMPORT
+}
+
+/// FHIR Task status values (https://build.fhir.org/valueset-task-status.html)
+enum TaskStatus {
+  DRAFT
+  REQUESTED
+  RECEIVED
+  ACCEPTED
+  IN_PROGRESS
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+/// FHIR Task priority (https://build.fhir.org/valueset-request-priority.html)
+enum TaskPriority {
+  ROUTINE
+  URGENT
+  ASAP
+  STAT
+}
+
+/// FHIR Task intent (https://build.fhir.org/valueset-task-intent.html)
+enum TaskIntent {
+  PROPOSAL      /// Manual task created by a user
+  ORDER         /// System-generated task from rules engine
+  PLAN          /// Planned future task
+  FILLER_ORDER  /// Auto-generated to fill a compliance gap
+}
+
+/// CoCM-specific task type codes
+enum TaskCode {
+  ASSESSMENT_DUE        /// No assessment within required window
+  CONTACT_OVERDUE       /// Patient not contacted within threshold
+  CONSULTATION_NEEDED   /// No psychiatric consultation this billing period
+  BILLING_THRESHOLD     /// Approaching billing threshold with time running out
+  CONSENT_RENEWAL       /// Consent missing or nearing expiry
+  CLINICAL_ESCALATION   /// Safety concern (e.g., PHQ-9 item 9 positive)
+  SCORE_WORSENING       /// Consecutive score increases detected
+  MANUAL                /// Ad-hoc task created by a user
+}
+
+// =============================================================================
+// User Model
+// =============================================================================
+
+/// Application user — maps to a CoCM team member
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String   @map("password_hash")
+  name         String
+  role         Role
+  npi          String?  /// National Provider Identifier (10-digit). Required for PSYCHIATRIC_CONSULTANT and PCP.
+  credential   String?  /// Professional credential (e.g., MD, DO, LCSW, RN, LPC, LMHC, PhD, PsyD, PMHNP). Scoped to state licensure requirements.
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  careTeamMembers  CareTeamMember[]
+  assessments      AssessmentScore[]  @relation("AssessmentPerformer")
+  consultations    Consultation[]     @relation("ConsultantConsultations")
+  timeEntries      TimeEntry[]
+  clinicalNotes    ClinicalNote[]
+  auditLogs        AuditLog[]
+  patientsAsPcp    Patient[]          @relation("PatientPcp")
+  tasksOwned       Task[]             @relation("TaskOwner")
+  tasksRequested   Task[]             @relation("TaskRequester")
+
+  @@map("users")
+}
+
+// =============================================================================
+// Patient Model — FHIR Patient
+// =============================================================================
+
+/// Patient record — maps to FHIR Patient resource
+model Patient {
+  id          String   @id @default(cuid())
+  mrn         String   @unique /// Medical Record Number
+  firstName   String   @map("first_name")
+  lastName    String   @map("last_name")
+  dateOfBirth DateTime @map("date_of_birth")
+  gender      String   /// FHIR AdministrativeGender: male | female | other | unknown
+  phone       String?
+  email       String?
+  address     Json?    /// FHIR Address structure: { line, city, state, postalCode }
+  insurance   Json?    /// { payerId, memberId, planName, groupNumber }
+
+  /// Reference to the patient's assigned PCP
+  pcpId String? @map("pcp_id")
+  pcp   User?   @relation("PatientPcp", fields: [pcpId], references: [id])
+
+  /// Referral source: how the patient came to CoCM
+  referralSource String? @map("referral_source") /// PCP | SELF | SCREENING | OTHER
+
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  episodes            Episode[]
+  assessmentScores    AssessmentScore[]
+  assessmentResponses AssessmentResponse[]
+  medications         Medication[]
+  clinicalNotes       ClinicalNote[]
+  consultations       Consultation[]
+  consents            Consent[]
+  timeEntries         TimeEntry[]
+  billingEvents       BillingEvent[]
+  contacts            PatientContact[]
+  tasks               Task[]
+
+  @@index([lastName, firstName])
+  @@index([isActive])
+  @@map("patients")
+}
+
+// =============================================================================
+// Episode Model — FHIR EpisodeOfCare
+// =============================================================================
+
+/// CoCM treatment episode — maps to FHIR EpisodeOfCare
+model Episode {
+  id        String        @id @default(cuid())
+  patientId String        @map("patient_id")
+  patient   Patient       @relation(fields: [patientId], references: [id])
+  status    EpisodeStatus @default(ACTIVE)
+  startDate DateTime      @map("start_date")
+  endDate   DateTime?     @map("end_date")
+
+  /// ICD-10-CM diagnosis codes: [{ code, display, isPrimary }]
+  diagnoses Json @default("[]")
+
+  /// Discharge reason (if status is FINISHED)
+  dischargeReason String? @map("discharge_reason")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  careTeamMembers  CareTeamMember[]
+  assessmentScores AssessmentScore[]
+  medications      Medication[]
+  clinicalNotes    ClinicalNote[]
+  consultations    Consultation[]
+  timeEntries      TimeEntry[]
+  billingEvents    BillingEvent[]
+
+  @@index([patientId, status])
+  @@map("episodes")
+}
+
+// =============================================================================
+// Care Team — FHIR CareTeam
+// =============================================================================
+
+/// Care team member assignment for an episode
+model CareTeamMember {
+  id        String    @id @default(cuid())
+  episodeId String    @map("episode_id")
+  episode   Episode   @relation(fields: [episodeId], references: [id])
+  userId    String    @map("user_id")
+  user      User      @relation(fields: [userId], references: [id])
+  role      Role
+  startDate DateTime  @default(now()) @map("start_date")
+  endDate   DateTime? @map("end_date")
+
+  @@unique([episodeId, userId, role])
+  @@map("care_team_members")
+}
+
+// =============================================================================
+// FHIR Questionnaire — Instrument Definitions
+// =============================================================================
+
+/// FHIR Questionnaire resource — stores the instrument definition as JSON.
+/// Each row represents one version of a validated assessment instrument.
+/// The FHIR JSON drives the form renderer and scoring engine.
+model Questionnaire {
+  id             String         @id @default(cuid())
+  instrumentType InstrumentType @unique @map("instrument_type")
+  name           String         /// Display name (e.g., "Patient Health Questionnaire-9")
+  version        String         @default("1.0") /// Instrument version
+  status         String         @default("active") /// FHIR: active | draft | retired
+
+  /// Full FHIR Questionnaire resource as JSON
+  fhirResource Json @map("fhir_resource")
+
+  /// Scoring configuration: thresholds, severity ranges, remission cutoff
+  scoringConfig Json @map("scoring_config")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  assessmentScores AssessmentScore[]
+
+  @@map("questionnaires")
+}
+
+// =============================================================================
+// Assessment Models — FHIR Observation + QuestionnaireResponse
+// =============================================================================
+
+/// Assessment total score — maps to FHIR Observation
+model AssessmentScore {
+  id             String         @id @default(cuid())
+  patientId      String         @map("patient_id")
+  patient        Patient        @relation(fields: [patientId], references: [id])
+  episodeId      String         @map("episode_id")
+  episode        Episode        @relation(fields: [episodeId], references: [id])
+  instrumentType InstrumentType @map("instrument_type")
+
+  /// Reference to the FHIR Questionnaire used
+  questionnaireId String?        @map("questionnaire_id")
+  questionnaire   Questionnaire? @relation(fields: [questionnaireId], references: [id])
+
+  /// Total numeric score
+  totalScore Int @map("total_score")
+
+  /// Severity classification (e.g., "Minimal", "Mild", "Moderate", "Severe")
+  severity String
+
+  /// LOINC code for the total score observation
+  loincCode String @map("loinc_code")
+
+  /// When the assessment was administered
+  administeredAt DateTime @map("administered_at")
+
+  /// Who administered/entered the assessment
+  performerId String @map("performer_id")
+  performer   User   @relation("AssessmentPerformer", fields: [performerId], references: [id])
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  // Relations
+  responses AssessmentResponse[]
+
+  @@index([patientId, instrumentType, administeredAt])
+  @@index([episodeId])
+  @@map("assessment_scores")
+}
+
+/// Individual question responses — maps to FHIR QuestionnaireResponse.item
+model AssessmentResponse {
+  id               String          @id @default(cuid())
+  assessmentScoreId String         @map("assessment_score_id")
+  assessmentScore  AssessmentScore @relation(fields: [assessmentScoreId], references: [id], onDelete: Cascade)
+  patientId        String          @map("patient_id")
+  patient          Patient         @relation(fields: [patientId], references: [id])
+
+  /// Question number (1-indexed)
+  questionNumber Int @map("question_number")
+
+  /// Question text for audit trail (denormalized)
+  questionText String @map("question_text")
+
+  /// LOINC code for this specific item
+  itemLoincCode String? @map("item_loinc_code")
+
+  /// Numeric response value
+  responseValue Int @map("response_value")
+
+  /// Human-readable response text (e.g., "Nearly every day")
+  responseText String? @map("response_text")
+
+  @@index([assessmentScoreId])
+  @@map("assessment_responses")
+}
+
+// =============================================================================
+// Medication Model — FHIR MedicationRequest
+// =============================================================================
+
+/// Psychiatric medication — maps to FHIR MedicationRequest
+model Medication {
+  id          String           @id @default(cuid())
+  patientId   String           @map("patient_id")
+  patient     Patient          @relation(fields: [patientId], references: [id])
+  episodeId   String           @map("episode_id")
+  episode     Episode          @relation(fields: [episodeId], references: [id])
+  name        String           /// Medication name (generic)
+  rxnormCode  String?          @map("rxnorm_code") /// RxNorm concept unique identifier
+  dosage      String           /// e.g., "50mg"
+  frequency   String           /// e.g., "once daily"
+  status      MedicationStatus @default(ACTIVE)
+  prescriber  String?          /// Name of prescribing provider
+  startDate   DateTime         @map("start_date")
+  endDate     DateTime?        @map("end_date")
+
+  /// Reason for stopping/changing (if status is STOPPED or COMPLETED)
+  discontinuationReason String? @map("discontinuation_reason")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([patientId, status])
+  @@map("medications")
+}
+
+// =============================================================================
+// Clinical Note — FHIR DocumentReference
+// =============================================================================
+
+/// Clinical note — maps to FHIR DocumentReference
+/// Notes are append-only: edits create a new note referencing the original.
+model ClinicalNote {
+  id        String   @id @default(cuid())
+  patientId String   @map("patient_id")
+  patient   Patient  @relation(fields: [patientId], references: [id])
+  episodeId String   @map("episode_id")
+  episode   Episode  @relation(fields: [episodeId], references: [id])
+  authorId  String   @map("author_id")
+  author    User     @relation(fields: [authorId], references: [id])
+  noteType  NoteType @map("note_type")
+  content   String   /// Clinical note content (text)
+
+  /// If this note supersedes a previous note (for corrections)
+  supersedesId String?       @unique @map("supersedes_id")
+  supersedes   ClinicalNote? @relation("NoteSupersedes", fields: [supersedesId], references: [id])
+  supersededBy ClinicalNote? @relation("NoteSupersedes")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([patientId, createdAt])
+  @@map("clinical_notes")
+}
+
+// =============================================================================
+// Consultation — FHIR Communication
+// =============================================================================
+
+/// Psychiatric consultation recommendation — maps to FHIR Communication
+model Consultation {
+  id           String   @id @default(cuid())
+  patientId    String   @map("patient_id")
+  patient      Patient  @relation(fields: [patientId], references: [id])
+  episodeId    String   @map("episode_id")
+  episode      Episode  @relation(fields: [episodeId], references: [id])
+  consultantId String   @map("consultant_id")
+  consultant   User     @relation("ConsultantConsultations", fields: [consultantId], references: [id])
+
+  /// When the consultation occurred
+  consultationDate DateTime @map("consultation_date")
+
+  /// Free-text recommendations from the consultant
+  recommendations String
+
+  /// Structured medication changes: [{ action, drug, dose, rationale }]
+  medicationChanges Json? @map("medication_changes")
+
+  /// Diagnostic considerations or updates
+  diagnosisUpdates Json? @map("diagnosis_updates")
+
+  /// Follow-up plan and next steps
+  followUpPlan String? @map("follow_up_plan")
+
+  /// Implementation status: PENDING | IMPLEMENTED | DECLINED
+  implementationStatus String @default("PENDING") @map("implementation_status")
+
+  /// Reason if implementation was declined
+  declinedReason String? @map("declined_reason")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([patientId, consultationDate])
+  @@index([episodeId])
+  @@map("consultations")
+}
+
+// =============================================================================
+// Consent — FHIR Consent
+// =============================================================================
+
+/// Patient consent for CoCM services — maps to FHIR Consent
+/// COMPLIANCE GATE 1: Active consent is required before time tracking is enabled
+model Consent {
+  id          String        @id @default(cuid())
+  patientId   String        @map("patient_id")
+  patient     Patient       @relation(fields: [patientId], references: [id])
+  status      ConsentStatus @default(ACTIVE)
+  scope       String        @default("cocm-treatment") /// Consent scope identifier
+  consentDate DateTime      @map("consent_date")
+  revokedDate DateTime?     @map("revoked_date")
+
+  /// Reference to external consent document (URL or document ID)
+  documentReference String? @map("document_reference")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([patientId, status])
+  @@map("consents")
+}
+
+// =============================================================================
+// Patient Contact — Engagement Tracking
+// =============================================================================
+
+/// Record of patient contacts for engagement tracking
+model PatientContact {
+  id        String      @id @default(cuid())
+  patientId String      @map("patient_id")
+  patient   Patient     @relation(fields: [patientId], references: [id])
+  type      ContactType
+  date      DateTime
+  duration  Int?        /// Duration in minutes
+
+  /// Whether the contact was successful (reached the patient)
+  successful Boolean @default(true)
+
+  /// Brief note about the contact
+  notes String?
+
+  /// Scheduled next contact date
+  nextContactDate DateTime? @map("next_contact_date")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([patientId, date])
+  @@map("patient_contacts")
+}
+
+// =============================================================================
+// Time Entry — Custom (no FHIR analog)
+// =============================================================================
+
+/// Billable time entry for CoCM services
+/// Minutes accumulate per patient per calendar month
+model TimeEntry {
+  id             String       @id @default(cuid())
+  patientId      String       @map("patient_id")
+  patient        Patient      @relation(fields: [patientId], references: [id])
+  episodeId      String       @map("episode_id")
+  episode        Episode      @relation(fields: [episodeId], references: [id])
+  practitionerId String       @map("practitioner_id")
+  practitioner   User         @relation(fields: [practitionerId], references: [id])
+  activityType   ActivityType @map("activity_type")
+  description    String?
+
+  /// Time period
+  startTime DateTime @map("start_time")
+  endTime   DateTime @map("end_time")
+
+  /// Duration in whole minutes (rounded from actual start/end)
+  durationMinutes Int @map("duration_minutes")
+
+  /// Billing period in YYYY-MM format (derived from startTime)
+  billingPeriod String @map("billing_period")
+
+  /// Whether this is a correction entry
+  isCorrection Boolean @default(false) @map("is_correction")
+
+  /// If correction, reference to the original entry
+  correctsEntryId String?    @unique @map("corrects_entry_id")
+  correctsEntry   TimeEntry? @relation("TimeEntryCorrection", fields: [correctsEntryId], references: [id])
+  correctedBy     TimeEntry? @relation("TimeEntryCorrection")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([patientId, billingPeriod])
+  @@index([practitionerId, billingPeriod])
+  @@map("time_entries")
+}
+
+// =============================================================================
+// Billing Event — FHIR Claim (partial)
+// =============================================================================
+
+/// Generated billing event when a CPT threshold is crossed
+model BillingEvent {
+  id            String             @id @default(cuid())
+  patientId     String             @map("patient_id")
+  patient       Patient            @relation(fields: [patientId], references: [id])
+  episodeId     String             @map("episode_id")
+  episode       Episode            @relation(fields: [episodeId], references: [id])
+  billingPeriod String             @map("billing_period") /// YYYY-MM
+  cptCode       String             @map("cpt_code") /// 99492, 99493, 99494, G2214, 99484
+  totalMinutes  Int                @map("total_minutes")
+  status        BillingEventStatus @default(PENDING)
+
+  /// Service date range for the billing period
+  serviceStartDate DateTime @map("service_start_date")
+  serviceEndDate   DateTime @map("service_end_date")
+
+  /// Compliance gate results at time of generation
+  complianceGates Json? @map("compliance_gates") /// { gate1: pass/fail, gate2: ... }
+
+  /// Which gate failed (if status is COMPLIANCE_HOLD)
+  failedGate String? @map("failed_gate")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@unique([patientId, billingPeriod, cptCode])
+  @@index([billingPeriod, status])
+  @@map("billing_events")
+}
+
+// =============================================================================
+// Audit Log — Immutable, Append-Only
+// =============================================================================
+
+/// Immutable audit trail for every state change in the system.
+/// This table has NO update or delete operations — entries are append-only.
+/// Minimum retention: 7 years per CMS record retention requirements.
+model AuditLog {
+  id        String      @id @default(cuid())
+  timestamp DateTime    @default(now())
+  userId    String      @map("user_id")
+  user      User        @relation(fields: [userId], references: [id])
+  action    AuditAction
+
+  /// What entity was affected
+  entityType String @map("entity_type") /// Patient, Episode, Assessment, etc.
+  entityId   String @map("entity_id")
+
+  /// Field-level changes: { fieldName: { old: value, new: value } }
+  changes Json?
+
+  /// Request context for security audit
+  context Json? /// { ipAddress, userAgent, route }
+
+  /// Why this action was taken (for corrections, etc.)
+  reason String?
+
+  @@index([entityType, entityId])
+  @@index([userId])
+  @@index([timestamp])
+  @@map("audit_logs")
+}
+
+// =============================================================================
+// Task Model — FHIR Task (https://build.fhir.org/task.html)
+// =============================================================================
+
+/// FHIR-aligned task for CoCM workflow management.
+/// System-generated tasks auto-create from compliance rules and clinical state.
+/// Manual tasks support ad-hoc BHCM workflow needs.
+/// Each column maps 1:1 to a FHIR Task resource element.
+model Task {
+  id String @id @default(cuid())
+
+  /// FHIR Task.status — current lifecycle state
+  status TaskStatus @default(REQUESTED)
+
+  /// FHIR Task.intent — actionability level
+  intent TaskIntent @default(ORDER)
+
+  /// FHIR Task.priority — urgency relative to other tasks
+  priority TaskPriority @default(ROUTINE)
+
+  /// FHIR Task.code — CoCM-specific task type
+  code TaskCode
+
+  /// FHIR Task.description — human-readable action text
+  description String
+
+  /// FHIR Task.for — the patient this task benefits
+  patientId String  @map("patient_id")
+  patient   Patient @relation(fields: [patientId], references: [id])
+
+  /// FHIR Task.focus — polymorphic reference to the entity this task is about
+  /// focusType: "Episode", "BillingEvent", "AssessmentScore", etc.
+  focusType String? @map("focus_type")
+  focusId   String? @map("focus_id")
+
+  /// FHIR Task.owner — the user responsible for executing this task
+  ownerId String? @map("owner_id")
+  owner   User?   @relation("TaskOwner", fields: [ownerId], references: [id])
+
+  /// FHIR Task.requester — who/what created the task (null = system)
+  requesterId String? @map("requester_id")
+  requester   User?   @relation("TaskRequester", fields: [requesterId], references: [id])
+
+  /// FHIR Task.businessStatus — domain-specific status detail
+  businessStatus String? @map("business_status")
+
+  /// FHIR Task.authoredOn — when the task was created
+  authoredOn DateTime @default(now()) @map("authored_on")
+
+  /// FHIR Task.lastModified — when the task was last updated
+  lastModified DateTime @updatedAt @map("last_modified")
+
+  /// FHIR Task.executionPeriod — time window for task execution
+  executionStart DateTime? @map("execution_start")
+  executionEnd   DateTime? @map("execution_end")
+
+  /// FHIR Task.input — structured context from the rule that generated this
+  /// e.g., { daysSinceLastAssessment: 35, threshold: 30 }
+  input Json?
+
+  /// FHIR Task.output — what resolved this task
+  /// e.g., { assessmentId: "clxyz...", resolvedBy: "auto" }
+  output Json?
+
+  /// Deduplication key: prevents the rules engine from creating duplicate tasks.
+  /// Format: "${code}:${patientId}:${focusId ?? 'global'}"
+  /// Cleared (set to null) when task reaches terminal state so future
+  /// occurrences of the same condition can create new tasks.
+  dedupKey String? @unique @map("dedup_key")
+
+  @@index([patientId, status])
+  @@index([ownerId, status])
+  @@index([code, status])
+  @@index([priority, status])
+  @@map("tasks")
+}
